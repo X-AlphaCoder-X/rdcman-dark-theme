@@ -451,9 +451,10 @@ public static class RdcPaint
     [DllImport("user32.dll")]
     static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
     [DllImport("kernel32.dll")] static extern uint GetCurrentProcessId();
-    const uint EVENT_OBJECT_CREATE = 0x8000, EVENT_OBJECT_SHOW = 0x8002, WINEVENT_OUTOFCONTEXT = 0;
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+    const uint EVENT_OBJECT_CREATE = 0x8000, EVENT_OBJECT_DESTROY = 0x8001, EVENT_OBJECT_SHOW = 0x8002, WINEVENT_OUTOFCONTEXT = 0;
     static WinEventProc winEventProc;      // kept alive for the lifetime of RDCMan
-    static IntPtr winEventHook;
+    static readonly Dictionary<uint, IntPtr> winEventHooks = new Dictionary<uint, IntPtr>();   // thread id -> hook
 
     static readonly HashSet<Control> watched = new HashSet<Control>();
     static readonly HashSet<IntPtr> smoothTrees = new HashSet<IntPtr>();
@@ -1304,14 +1305,10 @@ public static class RdcPaint
         CAccent = Mix(CBack, CText, 0.25);
         Dark = (0.299 * CBack.R + 0.587 * CBack.G + 0.114 * CBack.B) < 140;
         EnsureCbt();
-        // Begin runs on RDCMan's UI thread, so these events arrive there, right as windows appear.
-        try
-        {
-            winEventProc = OnWinEvent;
-            winEventHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, IntPtr.Zero,
-                                           winEventProc, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
-        }
-        catch { }
+        // RDCMan 3.x calls Begin on its start-up thread, which is not the thread its windows live on. The
+        // events of this first hook are handed over to the right thread (OnWinEvent); the sweep then adds a
+        // hook on RDCMan's UI thread itself.
+        EnsureWinEvent();
         // Backup sweep in case anything was missed.
         timer = new System.Threading.Timer(Tick, null, 300, Math.Max(250, pollMs));
     }
@@ -1340,6 +1337,7 @@ public static class RdcPaint
         try
         {
             EnsureCbt();
+            EnsureWinEvent();
             if (TraceOn && inventoryRuns == 0 && Environment.TickCount - traceStart > 4000) DumpInventory("4 s after start");
             if (themed.Count > 5000) themed.Clear();
             if (scrollState.Count > 5000) scrollState.Clear();
@@ -1380,6 +1378,7 @@ public static class RdcPaint
     // was already on screen when first seen gets one frame repaint.
     static void Caption(Form f)
     {
+        if (f.IsDisposed || !f.IsHandleCreated) return;    // f.Handle would build a new window
         IntPtr h = f.Handle;
         string title = f.Text ?? "";
         string last;
@@ -1393,13 +1392,67 @@ public static class RdcPaint
         }
     }
 
+    // Hooks the window events on the calling thread. The events of an out-of-context hook arrive on the
+    // thread that set it up, so RDCMan's UI thread needs its own (added by the sweep, which runs there).
+    static void EnsureWinEvent()
+    {
+        try
+        {
+            uint tid = GetCurrentThreadId();
+            lock (winEventHooks)
+            {
+                if (winEventHooks.ContainsKey(tid)) return;
+                if (winEventProc == null) winEventProc = OnWinEvent;
+                IntPtr hk = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, IntPtr.Zero,
+                                            winEventProc, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+                winEventHooks[tid] = hk;
+                Log("window-event hook " + (hk != IntPtr.Zero ? "installed" : "NOT installed") + " on thread " + tid);
+            }
+        }
+        catch (Exception ex) { Log("window-event hook failed: " + ex.GetType().Name + " " + ex.Message); }
+    }
+
+    static bool HasWinEvent(uint tid)
+    {
+        lock (winEventHooks) { IntPtr hk; return winEventHooks.TryGetValue(tid, out hk) && hk != IntPtr.Zero; }
+    }
+
+    // A window is only ever touched on the thread that owns it. Touched from another thread, a window
+    // RDCMan has just closed (a Properties dialog, say) gets a new handle built on that thread, and if
+    // RDCMan disposes the dialog at that moment it fails with "Dispose() cannot be called while doing
+    // CreateHandle()". So an event that arrives on the wrong thread is left to the owner's own hook, or
+    // handed over to the owner when it has none yet.
     static void OnWinEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (idObject != 0 || idChild != 0 || hwnd == IntPtr.Zero) return;   // whole windows only
+        if (ev == EVENT_OBJECT_DESTROY) return;                             // inside the hooked range, not wanted
         try
         {
+            uint owner = GetWindowThreadProcessId(hwnd, IntPtr.Zero);
+            if (owner == 0) return;                                         // the window is gone
+            if (owner != GetCurrentThreadId())
+            {
+                if (HasWinEvent(owner)) return;                             // the owner's hook gets this event too
+                Control oc = Control.FromHandle(hwnd);
+                if (oc == null || oc.IsDisposed || !oc.IsHandleCreated) return;
+                // BeginInvoke never builds a handle: it fails if the window is gone, and is dropped if the
+                // window closes before it runs.
+                oc.BeginInvoke(new MethodInvoker(delegate { OnWindowEvent(ev, hwnd); }));
+                return;
+            }
+            OnWindowEvent(ev, hwnd);
+        }
+        catch (Exception ex) { Note("event handover failed: " + ex.GetType().Name); }
+    }
+
+    // Runs on the window's own thread.
+    static void OnWindowEvent(uint ev, IntPtr hwnd)
+    {
+        try
+        {
+            if (!IsWindow(hwnd)) return;
             Control c = Control.FromHandle(hwnd);          // only RDCMan's own WinForms windows
-            if (c == null || c.IsDisposed) return;
+            if (c == null || c.IsDisposed || !c.IsHandleCreated || c.Handle != hwnd) return;
             if (renderer == null) renderer = new Renderer();
             if (ToolStripManager.Renderer != renderer) ToolStripManager.Renderer = renderer;
             Form f = c as Form;
@@ -2015,6 +2068,39 @@ function Show-TraceHint {
     else { Write-Host 'No trace file was written (the color code may not have loaded).' -ForegroundColor Yellow }
 }
 
+# Closes every running RDCMan.exe the hard way (taskkill /f), for a copy that hangs or is stuck in the
+# background. Unsaved changes in it are lost. Returns $true once no RDCMan is left.
+function Stop-RdcmanForce {
+    Write-Host 'Force closing RDCMan (taskkill /f) ...' -ForegroundColor Yellow
+    & "$env:SystemRoot\System32\taskkill.exe" /f /im RDCMan.exe 2>$null | Out-Null
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process -Name RDCMan -ErrorAction SilentlyContinue)) { Write-Host 'RDCMan closed.' -ForegroundColor Green; return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-Host 'RDCMan is still running. It may run as admin while this window does not, or as another user.' -ForegroundColor Yellow
+    return $false
+}
+
+# Force closes RDCMan until none is left, or the user gives up (Q). Returns $false when they quit.
+function Close-RdcmanForce {
+    while (-not (Stop-RdcmanForce)) {
+        $ans = (Read-Host 'Press Enter to try again, or Q + Enter to quit').Trim()
+        if ($ans -match '^[Qq]$') { return $false }
+    }
+    return $true
+}
+
+# True when Enter was pressed in this window (other keys are dropped). Never waits.
+function Test-EnterPressed {
+    try {
+        while ([Console]::KeyAvailable) {
+            if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { return $true }
+        }
+    }
+    catch { }
+    return $false
+}
+
 function Invoke-HookMode($Theme, [string]$Exe) {
     $dll = Get-ColorDll
     $hookLog = Join-Path $env:TEMP 'rdcman-color-hook.txt'
@@ -2070,7 +2156,20 @@ function Invoke-HookMode($Theme, [string]$Exe) {
         Write-Host 'RDCMan runs on its own now - closing this window does NOT close RDCMan.'
         Write-Host "Details (incl. the window layout of each connected session) are logged to $hookLog"
         Write-Host 'Waiting for RDCMan to close ...'
-        $proc.WaitForExit()
+        Write-Host 'If RDCMan hangs, press Enter here: it is force closed and started again.' -ForegroundColor Cyan
+        [void](Test-EnterPressed)                       # drop keys pressed before now
+        $restart = $false
+        while (-not $proc.WaitForExit(300)) {
+            if (Test-EnterPressed) { $restart = $true; break }
+        }
+        if ($restart) {
+            Write-Host ''
+            if (-not (Close-RdcmanForce)) { return }
+            Show-TraceHint
+            Write-Host 'Starting RDCMan again ...' -ForegroundColor Green
+            continue
+        }
+        $proc.WaitForExit()                             # also waits for the exit code
 
         Write-Host ''
         Write-Host "RDCMan closed (exit code $($proc.ExitCode))." -ForegroundColor Green
@@ -2238,10 +2337,13 @@ if (-not $HostChild) {
     try { Set-Content -Path $savedPathFile -Value $exe -Encoding UTF8 } catch { }
 
     # RDCMan must be started by this script; a copy opened normally cannot be recolored fully.
+    # A copy that is open or stuck in the background is force closed on Enter, then started here.
     while (Get-Process -Name RDCMan -ErrorAction SilentlyContinue) {
         Write-Host ''
-        Write-Host 'RDCMan is already open. Close it (sessions reconnect when it reopens here),' -ForegroundColor Yellow
-        [void](Read-Host 'then press Enter')
+        Write-Host 'RDCMan is already open, or stuck in the background.' -ForegroundColor Yellow
+        $ans = (Read-Host 'Press Enter to force close it and start it here (unsaved RDCMan changes are lost), or Q + Enter to quit').Trim()
+        if ($ans -match '^[Qq]$') { return }
+        if (-not (Close-RdcmanForce)) { return }
     }
 
     # RDCMan 3.x (single .NET 8 exe): launch it normally with the startup hook.

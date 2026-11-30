@@ -52,6 +52,7 @@ RDCMan opens in the new colours.
 
 - **Start RDCMan through the script from now on.** The menu bar and panels are drawn inside RDCMan, so they can't be recoloured from outside. The script starts RDCMan itself and recolours it from the inside.
 - **Keep the PowerShell window open.** Closing it closes RDCMan too. To hide that window, see [Hidden shortcut](#hidden-shortcut).
+- **RDCMan hangs or is stuck.** Press Enter in the PowerShell window. The script force closes RDCMan (`taskkill /f /im RDCMan.exe`) and starts it again with the colours. If an old RDCMan is still open or stuck in the background when you start the script, it offers the same thing: Enter force closes it and starts a fresh one, Q + Enter quits. A force close loses changes you haven't saved in RDCMan.
 - **Finding RDCMan.** The script looks in the folder you set with `P`, then `C:\Tools\RDCMan`, then any RDCMan that's already running, then the script's own folder, `Downloads`, `Desktop`, and `Program Files\Microsoft\Remote Desktop Connection Manager`. If it can't find RDCMan, it asks.
 - **The server list keeps its classic rows.** By default only its colours change, and its scrollbar is dark. The animated dark theme made the selected row fade through the background colour every time focus moved, which looked like a blink. Add `darktree` to the options file (see [Troubleshooting](#troubleshooting)) if you want it back.
 - **Nothing is installed.** Your settings live in a few small text files in `%APPDATA%` (`rdcman-color-*.txt`). Delete them to reset.
@@ -117,7 +118,7 @@ There are also a few optional tweaks you can try. Create `%APPDATA%\rdcman-color
 | `nocolorskip` | Pass every tree colour message on, including ones that change nothing |
 | `sessionguard` | Also paint the area behind each session in the theme colour. Off by default, because it paints at the moment focus moves into a session |
 
-**RDCMan showed an error ending in "Dispose() cannot be called while doing CreateHandle()".** Version 1.1.1 removes the most likely cause. If it still happens, the script writes `%TEMP%\rdcman-color-crash.txt` with the steps it took just before. Attach that file to an [issue](../../issues). It holds window types and the call stack, never window titles or server names, but read it first anyway.
+**RDCMan showed an error ending in "Dispose() cannot be called while doing CreateHandle()".** Version 1.2.0 fixes the cause that a crash note showed, which was the script touching a closed dialog from the wrong thread. If it still happens, the script writes `%TEMP%\rdcman-color-crash.txt` with the steps it took just before. Attach that file to an [issue](../../issues). It holds window types and the call stack, never window titles or server names, but read it first anyway.
 
 **Want the white look back?** Just start RDCMan the normal way, without the script. Nothing is changed permanently.
 

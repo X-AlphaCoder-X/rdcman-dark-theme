@@ -2,6 +2,18 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Each version is a [GitHub release](../../releases) with a zip of the files.
 
+## 1.2.0 - 2026-11-30
+
+### Added
+
+- Force restart for a hung RDCMan. Press Enter in the PowerShell window and the script closes RDCMan with `taskkill /f /im RDCMan.exe`, then starts it again with your colours.
+- If RDCMan is already open or stuck in the background when the script starts, Enter force closes it and starts a fresh copy. Q + Enter quits. A force close loses any changes you haven't saved in RDCMan.
+
+### Fixed
+
+- The "Dispose() cannot be called while doing CreateHandle()" error when closing a server's Properties. The script could touch RDCMan's windows from a thread other than the one that owns them. After a dialog closed, that could make WinForms build a new window for it on the wrong thread just as RDCMan disposed it. Each window is now only handled on its own thread.
+- Events for windows that are being destroyed are no longer treated as "window shown".
+
 ## 1.1.2 - 2026-11-14
 
 ### Fixed
