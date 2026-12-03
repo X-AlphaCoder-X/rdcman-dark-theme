@@ -2,6 +2,27 @@
 
 Versions follow [Semantic Versioning](https://semver.org/). Each version is a [GitHub release](../../releases) with a zip of the files.
 
+## 1.3.0 - 2026-12-02
+
+### Added
+
+- More error logging. When the script catches an error and carries on, it now writes where it happened and the error message to a log. The launcher writes to `%TEMP%\rdcman-color-error.txt` and the colour code inside RDCMan writes to `%TEMP%\rdcman-color-hook.txt`, which RDCMan 2.x now gets too. Each place is logged once and every log has a line limit, so a repeating error can't fill it up.
+- Your user name, computer name, domain and profile path are taken out of every log before it's written.
+- Each start deletes the logs from the last run, so they don't pile up. That includes the crash note, so copy `rdcman-color-crash.txt` somewhere else first if you want to keep it.
+
+### Security
+
+- Force restart only closes the RDCMan in your own Windows session. Because the script runs as Administrator, it used to close other people's RDCMan on a shared server too.
+- The colour DLL is built fresh under a random name on every start and old copies are deleted. It used to keep a fixed name in `%TEMP%`, where another program could swap it out.
+- `powershell.exe` and `taskkill.exe` are started from the system folder Windows reports, not from a path a user variable can change. `rdc.bat` uses the full path as well.
+- When the script restarts itself as Administrator, folder and file names are quoted with PowerShell's own escaping. A folder name with curly quotes could break out of the old quoting.
+- Paths are read literally, so a user name with `[` or `]` in it works.
+
+### Fixed
+
+- The title bar of the main RDCMan window stayed light when it opened and only turned dark after you switched to another app and back. This came in with the 1.2.0 thread fix. The title bar colour is now set the moment the window is created again, as it was before 1.2.0. The crash fix from 1.2.0 is unchanged.
+- The backup sweep that recolours windows the hooks missed now starts again if the window it was running on closes. Before, it could stop for the rest of the run.
+
 ## 1.2.0 - 2026-11-30
 
 ### Added

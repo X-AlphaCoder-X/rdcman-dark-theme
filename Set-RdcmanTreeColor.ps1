@@ -87,7 +87,12 @@ catch {
     Write-Host ''
     Write-Host 'ERROR:' -ForegroundColor Red
     Write-Host $RdcMsg -ForegroundColor Red
-    try { Add-Content -LiteralPath $RdcErrorLog -Value ("[{0}] {1}`r`n" -f (Get-Date), $RdcMsg) } catch { }
+    $RdcLogMsg = $RdcMsg
+    # %TEMP% first: it is often the short form (C:\Users\JOHNSM~1\...), which the profile path does not match.
+    foreach ($RdcPair in @(@($env:TEMP, '%TEMP%'), @($env:TMP, '%TEMP%'), @($env:USERPROFILE, '%USERPROFILE%'), @($env:USERNAME, '<user>'), @($env:COMPUTERNAME, '<computer>'), @($env:USERDOMAIN, '<domain>'))) {
+        if ($RdcPair[0] -and $RdcPair[0].Length -ge 3) { $RdcLogMsg = $RdcLogMsg -replace [regex]::Escape($RdcPair[0]), $RdcPair[1] }
+    }
+    try { Add-Content -LiteralPath $RdcErrorLog -Value ("[{0}] {1}`r`n" -f (Get-Date), $RdcLogMsg) } catch { }   # the log itself failed: nowhere left to report it
     Write-Host "Saved to $RdcErrorLog" -ForegroundColor Yellow
 }
 finally {
@@ -117,13 +122,39 @@ $ErrorActionPreference = 'Stop'
 
 # Errors are caught and shown by the safety wrapper at the top of the file.
 $logFile = Join-Path $env:TEMP 'rdcman-color-error.txt'
+
+# Errors the launcher caught and stepped past go to $logFile: once per place, at most 40 a run, as the error
+# type and message with the user's profile path, user name and computer name taken out. Never writes output.
+$script:loggedPlaces = @{}
+# Takes the user's profile path, user name and computer name out of text written to a log file. %TEMP% goes
+# first: it is often the short form (C:\Users\JOHNSM~1\...), which the profile path does not match.
+function Hide-Private([string]$Text) {
+    if (-not $Text) { return $Text }
+    foreach ($pair in @(@($env:TEMP, '%TEMP%'), @($env:TMP, '%TEMP%'), @($env:USERPROFILE, '%USERPROFILE%'), @($env:USERNAME, '<user>'), @($env:COMPUTERNAME, '<computer>'), @($env:USERDOMAIN, '<domain>'))) {
+        if ($pair[0] -and $pair[0].Length -ge 3) { $Text = $Text -replace [regex]::Escape($pair[0]), $pair[1] }
+    }
+    return $Text
+}
+function Write-CaughtError([string]$Where, $Err) {
+    try {
+        if ($script:loggedPlaces.ContainsKey($Where) -or $script:loggedPlaces.Count -ge 40) { return }
+        $script:loggedPlaces[$Where] = $true
+        $ex = if ($Err -is [System.Management.Automation.ErrorRecord]) { $Err.Exception } else { $Err }
+        $msg = ("{0}: {1}" -f $ex.GetType().Name, $ex.Message) -replace '[\r\n]+', ' '
+        if ($msg.Length -gt 200) { $msg = $msg.Substring(0, 200) + '...' }
+        Add-Content -LiteralPath $logFile -Value ("[{0}] caught error in {1}: {2}" -f (Get-Date), $Where, (Hide-Private $msg))
+    }
+    catch { }   # logging must never stop the launcher
+}
 $global:RdcIsChild = [bool]$HostChild
 
 # Default RDCMan location - change this line if you move RDCMan (folder or full .exe path).
 $DefaultRdcmanPath = 'C:\Tools\RDCMan'
 
 # ------------------------------------------ restart as Administrator + STA ---
-$psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# The system folder comes from Windows itself, not from %WINDIR%: a user variable can change %WINDIR%, and this
+# path is started as Administrator.
+$psExe = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 $scriptPath = $RdcScriptFile
 $scriptDir  = Split-Path -LiteralPath $scriptPath
 $bound = @{}
@@ -134,7 +165,11 @@ if ($bound.ContainsKey('RdcmanPath') -and (Test-Path -LiteralPath $RdcmanPath)) 
 
 # Every restart of this script goes through -EncodedCommand, so spaces, quotes,
 # & or brackets in the script path, the RDCMan path or any value can never break it.
-function ConvertTo-PsLiteral([string]$Value) { return "'" + $Value.Replace("'", "''") + "'" }
+# PowerShell also ends a '...' string at the curly quotes (U+2018 to U+201B, as in "Bob's folder" typed in
+# Word), so all of them are doubled, not just the plain one.
+function ConvertTo-PsLiteral([string]$Value) {
+    return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
+}
 
 function Get-RelaunchArgs([hashtable]$Params, [switch]$NoExit, [switch]$PassExitCode) {
     $cmd = 'Set-Location -LiteralPath ' + (ConvertTo-PsLiteral $scriptDir) + '; & ' + (ConvertTo-PsLiteral $scriptPath)
@@ -166,6 +201,7 @@ if (-not (Test-Admin) -and -not $NoElevate) {
         return
     }
     catch {
+        Write-CaughtError 'start as Administrator' $_
         Write-Host 'Administrator rights were declined; continuing without them.' -ForegroundColor Yellow
     }
 }
@@ -222,10 +258,24 @@ $savedPathFile = Join-Path $env:APPDATA 'rdcman-color-path.txt'
 $script:traceOn = [bool]$Trace
 $traceLog = Join-Path $env:TEMP 'rdcman-color-trace.txt'
 
+# What the color code reports from inside RDCMan (hooks installed, caught errors). Emptied at each start.
+$hookLog = Join-Path $env:TEMP 'rdcman-color-hook.txt'
+
+# Every run starts with no logs, so they never pile up: the error log, the hook log, the crash note and the
+# blink trace of the last run are deleted. Only the main window does this; the helper process that hosts
+# RDCMan writes to them.
+if (-not $HostChild) {
+    $crashLog = Join-Path ([IO.Path]::GetTempPath()) 'rdcman-color-crash.txt'
+    foreach ($oldLog in @($logFile, $hookLog, $traceLog, $crashLog)) {
+        try { if (Test-Path -LiteralPath $oldLog) { Remove-Item -LiteralPath $oldLog -Force -ErrorAction Stop } }
+        catch { Write-CaughtError 'clear old logs' $_ }
+    }
+}
+
 # ---- remembered option: color the empty area around a small session (default OFF) ----
 $sessionBgFile = Join-Path $env:APPDATA 'rdcman-color-sessionbg.txt'
 $script:sessionBg = $false
-try { if ((Get-Content -LiteralPath $sessionBgFile -ErrorAction Stop | Select-Object -First 1) -eq 'On') { $script:sessionBg = $true } } catch { }
+try { if ((Get-Content -LiteralPath $sessionBgFile -ErrorAction Stop | Select-Object -First 1) -eq 'On') { $script:sessionBg = $true } } catch { if (Test-Path -LiteralPath $sessionBgFile) { Write-CaughtError 'read session background setting' $_ } }
 if ($SessionBackground -and $SessionBackground -notmatch '^(On|Off)$') {
     Write-Host "Ignoring -SessionBackground '$SessionBackground' (use On or Off)." -ForegroundColor Yellow
 }
@@ -234,7 +284,7 @@ if ($SessionBackground -eq 'Off') { $script:sessionBg = $false }
 
 function Save-SessionBg {
     $v = if ($script:sessionBg) { 'On' } else { 'Off' }
-    try { Set-Content -LiteralPath $sessionBgFile -Value $v -Encoding UTF8 } catch { }
+    try { Set-Content -LiteralPath $sessionBgFile -Value $v -Encoding UTF8 } catch { Write-CaughtError 'save session background setting' $_ }
 }
 function Get-SessionBgText { if ($script:sessionBg) { 'ON' } else { 'OFF' } }
 
@@ -242,10 +292,10 @@ function Get-SessionBgText { if ($script:sessionBg) { 'ON' } else { 'OFF' } }
 # The C# part reads the same file when RDCMan starts, so a change applies the next time RDCMan is started.
 $freezeFile = Join-Path $env:APPDATA 'rdcman-color-freezefocus.txt'
 $script:freezeFocus = $true
-try { if ((Get-Content -LiteralPath $freezeFile -ErrorAction Stop | Select-Object -First 1) -eq 'Off') { $script:freezeFocus = $false } } catch { }
+try { if ((Get-Content -LiteralPath $freezeFile -ErrorAction Stop | Select-Object -First 1) -eq 'Off') { $script:freezeFocus = $false } } catch { if (Test-Path -LiteralPath $freezeFile) { Write-CaughtError 'read freeze focus setting' $_ } }
 function Save-FreezeFocus {
     $v = if ($script:freezeFocus) { 'On' } else { 'Off' }
-    try { Set-Content -LiteralPath $freezeFile -Value $v -Encoding UTF8 } catch { }
+    try { Set-Content -LiteralPath $freezeFile -Value $v -Encoding UTF8 } catch { Write-CaughtError 'save freeze focus setting' $_ }
 }
 function Get-FreezeFocusText { if ($script:freezeFocus) { 'ON' } else { 'OFF' } }
 
@@ -261,17 +311,24 @@ function Resolve-RdcmanExe([string]$PathIn) {
     return $null
 }
 
+# The RDCMan copies running in this Windows session. On a shared server other users' RDCMan runs in their own
+# sessions, and the script never looks at, waits for or closes those.
+function Get-RdcmanHere {
+    $here = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    return @(Get-Process -Name RDCMan -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $here })
+}
+
 # Looks everywhere without asking: -RdcmanPath, saved choice, default, running RDCMan, common places.
 function Find-Rdcman {
     $e = Resolve-RdcmanExe $RdcmanPath
     if ($e) { return $e }
-    if (Test-Path $savedPathFile) {
-        $e = Resolve-RdcmanExe (Get-Content $savedPathFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (Test-Path -LiteralPath $savedPathFile) {
+        $e = Resolve-RdcmanExe (Get-Content -LiteralPath $savedPathFile -ErrorAction SilentlyContinue | Select-Object -First 1)
         if ($e) { return $e }
     }
     $e = Resolve-RdcmanExe $DefaultRdcmanPath
     if ($e) { return $e }
-    $p = Get-Process -Name RDCMan -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1
+    $p = Get-RdcmanHere | Where-Object { $_.Path } | Select-Object -First 1
     if ($p) { return $p.Path }
     $candidates = @(
         $scriptDir,
@@ -292,7 +349,7 @@ function Read-RdcmanPath([string]$Current) {
         if (-not $in -and $Current) { return $Current }
         $e = Resolve-RdcmanExe $in
         if ($e) {
-            try { Set-Content -Path $savedPathFile -Value $e -Encoding UTF8 } catch { }
+            try { Set-Content -LiteralPath $savedPathFile -Value $e -Encoding UTF8 } catch { Write-CaughtError 'save RDCMan location (menu)' $_ }
             Write-Host "RDCMan location set: $e" -ForegroundColor Green
             return $e
         }
@@ -485,7 +542,69 @@ public static class RdcPaint
     static void Log(string msg)
     {
         if (string.IsNullOrEmpty(LogPath)) return;
-        try { System.IO.File.AppendAllText(LogPath, DateTime.Now.ToString("s") + " " + msg + Environment.NewLine); } catch { }
+        try { System.IO.File.AppendAllText(LogPath, DateTime.Now.ToString("s") + " " + Scrub(msg) + Environment.NewLine); } catch { }   // the log itself failed: nowhere to report it
+    }
+
+    // ---- errors the script caught and stepped past ----------------------------------------------------
+    // Each place is logged once per error type, at most 60 lines a run, so a repeating error cannot flood
+    // the log. Only the error type and its message go in, cleaned by Scrub. Window titles and server names
+    // are never logged.
+    const int FailLinesMax = 60;
+    static readonly HashSet<string> failSeen = new HashSet<string>();
+    static int failLines;
+
+    static void Fail(string where, Exception ex)
+    {
+        try
+        {
+            if (ex == null) return;
+            int number;
+            lock (failSeen)
+            {
+                if (failLines >= FailLinesMax || !failSeen.Add(where + "|" + ex.GetType().FullName)) return;
+                number = ++failLines;
+            }
+            Note("caught " + where + ": " + ex.GetType().Name);
+            string msg = (ex.Message ?? "").Replace("\r", " ").Replace("\n", " ");
+            if (msg.Length > 200) msg = msg.Substring(0, 200) + "...";
+            Log("caught error in " + where + ": " + ex.GetType().Name + ": " + msg
+                + (number == FailLinesMax ? " (no more caught errors are logged this run)" : ""));
+        }
+        catch { }                                       // logging must never fail the code that called it
+    }
+
+    // Takes the user's profile path, user name and computer name out of anything written to a log file. The
+    // temp folder goes first: it is often the short form (C:\Users\JOHNSM~1\...), which the profile path does
+    // not match.
+    static string[] scrubFrom;
+    internal static string Scrub(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        try
+        {
+            if (scrubFrom == null)
+            {
+                scrubFrom = new string[]
+                {
+                    (Environment.GetEnvironmentVariable("TEMP") ?? "").TrimEnd('\\'), "%TEMP%",
+                    (Environment.GetEnvironmentVariable("TMP") ?? "").TrimEnd('\\'), "%TEMP%",
+                    System.IO.Path.GetTempPath().TrimEnd('\\'), "%TEMP%",
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "%USERPROFILE%",
+                    Environment.UserName, "<user>",
+                    Environment.MachineName, "<computer>",
+                    Environment.UserDomainName, "<domain>"
+                };
+            }
+            for (int i = 0; i < scrubFrom.Length; i += 2)
+            {
+                string from = scrubFrom[i];
+                if (string.IsNullOrEmpty(from) || from.Length < 3) continue;     // too short to replace safely
+                s = System.Text.RegularExpressions.Regex.Replace(s, System.Text.RegularExpressions.Regex.Escape(from),
+                                                                 scrubFrom[i + 1], System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            }
+        }
+        catch { }                                       // a failed clean-up leaves the text as it was (it runs while logging)
+        return s;
     }
 
     static string ClassOf(IntPtr h) { StringBuilder sb = new StringBuilder(256); GetClassName(h, sb, sb.Capacity); return sb.ToString(); }
@@ -505,7 +624,7 @@ public static class RdcPaint
             if (m.Msg == WM_ERASEBKGND)
             {
                 bool done = false;
-                try { done = FillBackground(m.HWnd, m.WParam); } catch { }
+                try { done = FillBackground(m.HWnd, m.WParam); } catch (Exception x_1) { Fail("WndProc", x_1); }
                 if (done) { m.Result = (IntPtr)1; return; }
             }
             base.WndProc(ref m);
@@ -522,7 +641,7 @@ public static class RdcPaint
                         finally { ReleaseDC(m.HWnd, hdc); }
                     }
                 }
-                catch { }
+                catch (Exception x_2) { Fail("WndProc#2", x_2); }
             }
         }
     }
@@ -571,7 +690,7 @@ public static class RdcPaint
                 else if (v.Equals("On", StringComparison.OrdinalIgnoreCase)) opts.Add("freezefocus");
             }
         }
-        catch { }
+        catch (Exception x_3) { Fail("LoadOptions", x_3); }
     }
 
     static bool Opt(string name) { return opts.Contains(name); }
@@ -670,7 +789,7 @@ public static class RdcPaint
             }
             Trace("WHO  " + what + "  " + value + sb.ToString());
         }
-        catch { }
+        catch (Exception x_4) { Fail("TraceWho", x_4); }
     }
 
     class Guard : NativeWindow
@@ -696,7 +815,7 @@ public static class RdcPaint
                     if (IsTree) DumpInventory("focus change on the server tree");
                 }
                 else rec = Armed();
-                if (rec && msg == WM_PAINT) { try { GetUpdateRect(m.HWnd, out upd, false); } catch { } }
+                if (rec && msg == WM_PAINT) { try { GetUpdateRect(m.HWnd, out upd, false); } catch (Exception x_5) { Fail("WndProc#3", x_5); } }
             }
 
             string note = "";
@@ -716,7 +835,7 @@ public static class RdcPaint
                     if (msg == 0x004E && HeaderWnd != IntPtr.Zero && !Opt("lightheader"))
                     {
                         bool done2 = false;
-                        try { done2 = HeaderNotify(this, ref m); } catch { }
+                        try { done2 = HeaderNotify(this, ref m); } catch (Exception x_6) { Fail("WndProc#4", x_6); }
                         if (done2) return;
                     }
                 }
@@ -728,7 +847,7 @@ public static class RdcPaint
                     // is only filled while it still has some other color (e.g. right after creation).
                     bool leave = IsTree && !Opt("keeptreefill") && TreeBackIsOurs(m.HWnd);
                     bool done = false;
-                    if (!leave) { try { done = FillBackground(m.HWnd, m.WParam); } catch { } }
+                    if (!leave) { try { done = FillBackground(m.HWnd, m.WParam); } catch (Exception x_7) { Fail("WndProc#5", x_7); } }
                     if (done)
                     {
                         m.Result = (IntPtr)1;
@@ -762,7 +881,7 @@ public static class RdcPaint
                         // Opt-in: a theme animation that started on the previous paint ends here and the
                         // final look is drawn directly.
                         try { BufferedPaintStopAllAnimations(m.HWnd); }
-                        catch { animStopBroken = true; }
+                        catch (Exception x_8) { Fail("WndProc#6", x_8); animStopBroken = true; }
                     }
                 }
             }
@@ -776,19 +895,20 @@ public static class RdcPaint
                 finally
                 {
                     SendMessage(m.HWnd, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
-                    try { InvalidateSelectedRow(m.HWnd); } catch { }
+                    try { InvalidateSelectedRow(m.HWnd); } catch (Exception x_9) { Fail("WndProc#7", x_9); }
                 }
                 if (rec) TraceAfter(this, ref m, upd, "focus handled with painting paused");
                 return;
             }
             base.WndProc(ref m);
-            if ((IsTree || IsList) && !Passive && msg == WM_REFLECT_NOTIFY && Opt("selectcolors")) { try { TweakRow(ref m); } catch { } }
+            if ((IsTree || IsList) && !Passive && msg == WM_REFLECT_NOTIFY && Opt("selectcolors")) { try { TweakRow(ref m); } catch (Exception x_10) { Fail("WndProc#8", x_10); } }
             if (rec) TraceAfter(this, ref m, upd, note);
         }
 
         protected override void OnHandleChange()
         {
-            if (Handle == IntPtr.Zero && Owner != IntPtr.Zero) { guards.Remove(Owner); Owner = IntPtr.Zero; }
+            try { if (Handle == IntPtr.Zero && Owner != IntPtr.Zero) { guards.Remove(Owner); Owner = IntPtr.Zero; } }
+            catch (Exception ex) { Fail("Guard.OnHandleChange", ex); }
         }
     }
 
@@ -807,7 +927,7 @@ public static class RdcPaint
         g.Owner = h;
         g.IsTree = tree;
         g.Label = LabelOf(c);
-        try { g.AssignHandle(h); } catch { return; }
+        try { g.AssignHandle(h); } catch (Exception x_11) { Fail("Protect", x_11); return; }
         guards[h] = g;
         if (tree) Log("guard on server tree 0x" + h.ToInt64().ToString("X"));
         if (tree && TraceOn) Trace("guard installed on tree " + g.Label);
@@ -824,7 +944,7 @@ public static class RdcPaint
         g.Owner = h;
         g.Passive = true;
         g.Label = LabelOf(c);
-        try { g.AssignHandle(h); } catch { return; }
+        try { g.AssignHandle(h); } catch (Exception x_12) { Fail("ProtectPassive", x_12); return; }
         guards[h] = g;
     }
 
@@ -836,7 +956,7 @@ public static class RdcPaint
             IntPtr r = SendMessage(h, TVM_GETBKCOLOR, IntPtr.Zero, IntPtr.Zero);
             return (int)(r.ToInt64() & 0xFFFFFF) == (Ref(CBack) & 0xFFFFFF);
         }
-        catch { return false; }
+        catch (Exception x_13) { Fail("TreeBackIsOurs", x_13); return false; }
     }
 
     // Once per tree window: take away the themed extras that animate or light up while focus and the
@@ -880,7 +1000,7 @@ public static class RdcPaint
             string line = traceLines > TraceMaxLines
                 ? "-- trace file is full; start again with trace on to record more --"
                 : (Environment.TickCount - traceStart).ToString().PadLeft(8) + " ms  " + msg;
-            try { System.IO.File.AppendAllText(TracePath, line + Environment.NewLine); } catch { }
+            try { System.IO.File.AppendAllText(TracePath, Scrub(line) + Environment.NewLine); } catch { }   // the trace file itself failed: nowhere to report it
         }
     }
 
@@ -1034,7 +1154,7 @@ public static class RdcPaint
             if (note.Length > 0) s += "   [" + note + "]";
             Trace(s);
         }
-        catch { }
+        catch (Exception x_14) { Fail("TraceAfter", x_14); }
     }
 
     static void DumpInventory(string why)
@@ -1043,10 +1163,10 @@ public static class RdcPaint
         inventoryRuns++;
         Trace("==== control inventory (" + why + ") ====");
         List<Form> forms = new List<Form>();
-        try { foreach (Form f in Application.OpenForms) forms.Add(f); } catch { }
+        try { foreach (Form f in Application.OpenForms) forms.Add(f); } catch (Exception x_15) { Fail("DumpInventory", x_15); }
         foreach (Form f in forms)
         {
-            try { if (!f.IsDisposed && f.IsHandleCreated) InventoryOf(f, 0); } catch { }
+            try { if (!f.IsDisposed && f.IsHandleCreated) InventoryOf(f, 0); } catch (Exception x_16) { Fail("DumpInventory#2", x_16); }
         }
         Trace("==== end of inventory ====");
     }
@@ -1060,22 +1180,22 @@ public static class RdcPaint
         Type b = t.BaseType;
         int n = 0;
         while (b != null && b != typeof(Control) && n++ < 8) { sb.Append(" : ").Append(b.Name); b = b.BaseType; }
-        try { if (!string.IsNullOrEmpty(c.Name)) sb.Append("  name=").Append(c.Name); } catch { }
-        try { sb.Append("  ").Append(c.Bounds.Width).Append('x').Append(c.Bounds.Height).Append(" visible=").Append(c.Visible).Append(" dock=").Append(c.Dock); } catch { }
+        try { if (!string.IsNullOrEmpty(c.Name)) sb.Append("  name=").Append(c.Name); } catch (Exception x_17) { Fail("InventoryOf", x_17); }
+        try { sb.Append("  ").Append(c.Bounds.Width).Append('x').Append(c.Bounds.Height).Append(" visible=").Append(c.Visible).Append(" dock=").Append(c.Dock); } catch (Exception x_18) { Fail("InventoryOf#2", x_18); }
         if (IsRdp(c)) { sb.Append("  (RDP session - not entered)"); Trace(sb.ToString()); return; }
         IntPtr h = IntPtr.Zero;
         if (c.IsHandleCreated)
         {
             h = c.Handle;
             sb.Append("  class=").Append(ClassOf(h));
-            try { sb.Append("  style=").Append(Hx(GetWindowLong(h, GWL_STYLE))).Append(" exstyle=").Append(Hx(GetWindowLong(h, -20))); } catch { }
+            try { sb.Append("  style=").Append(Hx(GetWindowLong(h, GWL_STYLE))).Append(" exstyle=").Append(Hx(GetWindowLong(h, -20))); } catch (Exception x_19) { Fail("InventoryOf#3", x_19); }
         }
         try
         {
             System.Reflection.PropertyInfo db = typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
             if (db != null) sb.Append("  DoubleBuffered=").Append(db.GetValue(c, null));
         }
-        catch { }
+        catch (Exception x_20) { Fail("InventoryOf#4", x_20); }
         TreeView tv = c as TreeView;
         if (tv != null)
         {
@@ -1085,7 +1205,7 @@ public static class RdcPaint
                   .Append(" HotTracking=").Append(tv.HotTracking).Append(" FullRowSelect=").Append(tv.FullRowSelect)
                   .Append(" ShowLines=").Append(tv.ShowLines).Append(" Focused=").Append(tv.Focused).Append("]");
             }
-            catch { }
+            catch (Exception x_21) { Fail("InventoryOf#5", x_21); }
             if (tv.IsHandleCreated)
             {
                 try
@@ -1094,24 +1214,24 @@ public static class RdcPaint
                       .Append(" treeBack=").Append(RefText((int)SendMessage(h, TVM_GETBKCOLOR, IntPtr.Zero, IntPtr.Zero).ToInt64()))
                       .Append(" treeText=").Append(RefText((int)SendMessage(h, TVM_GETTEXTCOLOR, IntPtr.Zero, IntPtr.Zero).ToInt64()));
                 }
-                catch { }
+                catch (Exception x_22) { Fail("InventoryOf#6", x_22); }
             }
             try
             {
                 TreeNode sn = tv.SelectedNode;
                 if (sn != null) sb.Append("  selectedNode back=").Append(sn.BackColor).Append(" fore=").Append(sn.ForeColor);
             }
-            catch { }
+            catch (Exception x_23) { Fail("InventoryOf#7", x_23); }
         }
         ListView lv = c as ListView;
         if (lv != null)
         {
-            try { sb.Append("  [ListView View=").Append(lv.View).Append(" OwnerDraw=").Append(lv.OwnerDraw).Append(" FullRowSelect=").Append(lv.FullRowSelect).Append(" HideSelection=").Append(lv.HideSelection).Append("]"); } catch { }
+            try { sb.Append("  [ListView View=").Append(lv.View).Append(" OwnerDraw=").Append(lv.OwnerDraw).Append(" FullRowSelect=").Append(lv.FullRowSelect).Append(" HideSelection=").Append(lv.HideSelection).Append("]"); } catch (Exception x_24) { Fail("InventoryOf#8", x_24); }
         }
         ListBox lb = c as ListBox;
         if (lb != null)
         {
-            try { sb.Append("  [ListBox DrawMode=").Append(lb.DrawMode).Append("]"); } catch { }
+            try { sb.Append("  [ListBox DrawMode=").Append(lb.DrawMode).Append("]"); } catch (Exception x_25) { Fail("InventoryOf#9", x_25); }
         }
         Trace(sb.ToString());
         Control[] kids = new Control[c.Controls.Count];
@@ -1131,8 +1251,8 @@ public static class RdcPaint
     {
         if (watched.Contains(ax)) return;
         watched.Add(ax);
-        ax.HandleCreated += delegate (object sender, EventArgs e) { try { if (Opt("sessionguard")) Protect((Control)sender, false); } catch { } };
-        ax.Disposed += delegate (object sender, EventArgs e) { watched.Remove((Control)sender); };
+        ax.HandleCreated += delegate (object sender, EventArgs e) { try { if (Opt("sessionguard")) Protect((Control)sender, false); } catch (Exception x_26) { Fail("WatchAx", x_26); } };
+        ax.Disposed += delegate (object sender, EventArgs e) { try { watched.Remove((Control)sender); } catch (Exception ex) { Fail("WatchAx disposed", ex); } };
     }
 
     // ---- window class brush + creation hook -------------------------------------------
@@ -1177,12 +1297,12 @@ public static class RdcPaint
                 Log("window-creation hook " + (hk != IntPtr.Zero ? "installed" : "NOT installed") + " on thread " + tid);
             }
         }
-        catch { }
+        catch (Exception x_27) { Fail("EnsureCbt", x_27); }
     }
 
     static IntPtr OnCbt(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode == HCBT_CREATEWND) { try { FixClass(wParam); } catch { } }
+        if (nCode == HCBT_CREATEWND) { try { FixClass(wParam); } catch (Exception x_28) { Fail("OnCbt", x_28); } }
         return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
@@ -1281,7 +1401,7 @@ public static class RdcPaint
         started = true;
         try { AppDomain.CurrentDomain.FirstChanceException += OnFirstChance; }
         catch (Exception ex) { Log("crash note not armed: " + ex.GetType().Name + " " + ex.Message); }
-        try { GuardOn = !System.IO.File.Exists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "rdcman-color-noguard.txt")); } catch { }
+        try { GuardOn = !System.IO.File.Exists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "rdcman-color-noguard.txt")); } catch (Exception x_29) { Fail("Begin", x_29); }
         LoadOptions();
         if (Opt("trace")) TraceOn = true;
         if (TraceOn)
@@ -1297,7 +1417,7 @@ public static class RdcPaint
                     + "colors back " + back + " text " + text + " line " + line + Environment.NewLine
                     + "How to read this: a focus change arms the recorder for 0.8 s; lines after it are what the windows did." + Environment.NewLine);
             }
-            catch { }
+            catch (Exception x_30) { Fail("Begin#2", x_30); }
         }
         CBack = Hex(back);
         CText = Hex(text);
@@ -1320,16 +1440,30 @@ public static class RdcPaint
 
     static int Ref(Color c) { return c.R | (c.G << 8) | (c.B << 16); }
 
+    static Form sweepHost;          // the form the last sweep was handed to
+
     static void Tick(object state)
     {
-        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
-        List<Form> forms = new List<Form>();
-        try { foreach (Form f in Application.OpenForms) forms.Add(f); } catch { }
-        Form host = null;
-        foreach (Form f in forms) { if (f.IsHandleCreated && !f.IsDisposed) { host = f; break; } }
-        if (host == null) { Interlocked.Exchange(ref busy, 0); return; }
-        try { host.BeginInvoke(new MethodInvoker(delegate { PaintAll(forms); })); }
-        catch { Interlocked.Exchange(ref busy, 0); }
+        // Runs on a thread-pool thread: an error escaping from here would end RDCMan.
+        if (Interlocked.CompareExchange(ref busy, 1, 0) != 0)
+        {
+            // A sweep handed to a form that closed before it ran never runs, so it never clears busy and the
+            // sweep would stop for good. Only then is a new one started; a slow sweep is waited for.
+            Form last = sweepHost;
+            if (last == null || (!last.IsDisposed && last.IsHandleCreated)) return;
+            Note("sweep lost with its window, starting a new one");
+        }
+        try
+        {
+            List<Form> forms = new List<Form>();
+            try { foreach (Form f in Application.OpenForms) forms.Add(f); } catch (Exception x_31) { Fail("Tick", x_31); }
+            Form host = null;
+            foreach (Form f in forms) { if (f.IsHandleCreated && !f.IsDisposed) { host = f; break; } }
+            if (host == null) { sweepHost = null; Interlocked.Exchange(ref busy, 0); return; }
+            sweepHost = host;
+            host.BeginInvoke(new MethodInvoker(delegate { PaintAll(forms); }));
+        }
+        catch (Exception x_32) { Fail("Tick#2", x_32); Interlocked.Exchange(ref busy, 0); }
     }
 
     static void PaintAll(List<Form> forms)
@@ -1354,7 +1488,7 @@ public static class RdcPaint
                 Walk(f);
             }
         }
-        catch { }
+        catch (Exception x_33) { Fail("PaintAll", x_33); }
         finally { Interlocked.Exchange(ref busy, 0); }
     }
 
@@ -1370,7 +1504,7 @@ public static class RdcPaint
             DwmSetWindowAttribute(h, 36, ref txt, 4);   // title text     (Windows 11)
             DwmSetWindowAttribute(h, 34, ref brd, 4);   // border         (Windows 11)
         }
-        catch { }
+        catch (Exception x_34) { Fail("CaptionAttrs", x_34); }
     }
 
     // Title bar colors are normally set the moment the window is created (before it is
@@ -1388,7 +1522,7 @@ public static class RdcPaint
         CaptionAttrs(h);
         if (!seen && IsWindowVisible(h))
         {
-            try { RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, RDW_FRAME_NOW); } catch { }
+            try { RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, RDW_FRAME_NOW); } catch (Exception x_35) { Fail("Caption", x_35); }
         }
     }
 
@@ -1430,6 +1564,11 @@ public static class RdcPaint
         {
             uint owner = GetWindowThreadProcessId(hwnd, IntPtr.Zero);
             if (owner == 0) return;                                         // the window is gone
+            // Title bar colors go on right here, whatever the thread: they must be set before the window is
+            // first drawn or Windows keeps the light frame until it is activated again, and the owner thread
+            // only gets to its events after the window is on screen. This is a plain call on the window
+            // handle; it never touches the form or builds a handle.
+            if (ev == EVENT_OBJECT_CREATE && Control.FromHandle(hwnd) is Form) CaptionAttrs(hwnd);
             if (owner != GetCurrentThreadId())
             {
                 if (HasWinEvent(owner)) return;                             // the owner's hook gets this event too
@@ -1442,7 +1581,7 @@ public static class RdcPaint
             }
             OnWindowEvent(ev, hwnd);
         }
-        catch (Exception ex) { Note("event handover failed: " + ex.GetType().Name); }
+        catch (Exception ex) { Note("event handover failed: " + ex.GetType().Name); Fail("OnWinEvent", ex); }
     }
 
     // Runs on the window's own thread.
@@ -1469,7 +1608,7 @@ public static class RdcPaint
             if (f != null) WhenCreated(f, PendingCaption, "caption", delegate { Caption(f); });
             Walk(c);
         }
-        catch (Exception ex) { Note("shown-handler failed: " + ex.GetType().Name); }
+        catch (Exception ex) { Note("shown-handler failed: " + ex.GetType().Name); Fail("OnWindowEvent", ex); }
     }
 
     // New controls are colored the moment they are added, before they are drawn.
@@ -1477,22 +1616,22 @@ public static class RdcPaint
     {
         if (watched.Contains(c)) return;
         watched.Add(c);
-        c.ControlAdded += delegate (object sender, ControlEventArgs e) { try { Walk(e.Control); } catch { } };
+        c.ControlAdded += delegate (object sender, ControlEventArgs e) { try { Walk(e.Control); } catch (Exception x_36) { Fail("Watch", x_36); } };
         c.HandleCreated += delegate (object sender, EventArgs e)
         {
             try { Control x = (Control)sender; Note("created " + KindOf(x)); Style(x); }
-            catch (Exception ex) { Note("created-handler failed: " + ex.GetType().Name); }
+            catch (Exception ex) { Note("created-handler failed: " + ex.GetType().Name); Fail("Watch created", ex); }
         };
         // The moment something changes a color, put ours back (before the next paint, not on the next sweep).
         c.BackColorChanged += delegate (object sender, EventArgs e)
         {
-            try { Control x = (Control)sender; if (!x.IsDisposed && !IsRdp(x) && x.BackColor != CBack) { if (TraceOn && x is TreeView) TraceWho("BackColor property set to", x.BackColor.Name); if (CanFix()) x.BackColor = CBack; } } catch { }
+            try { Control x = (Control)sender; if (!x.IsDisposed && !IsRdp(x) && x.BackColor != CBack) { if (TraceOn && x is TreeView) TraceWho("BackColor property set to", x.BackColor.Name); if (CanFix()) x.BackColor = CBack; } } catch (Exception x_37) { Fail("Watch#2", x_37); }
         };
         c.ForeColorChanged += delegate (object sender, EventArgs e)
         {
-            try { Control x = (Control)sender; if (!x.IsDisposed && !IsRdp(x) && x.ForeColor != CText) { if (TraceOn && x is TreeView) TraceWho("ForeColor property set to", x.ForeColor.Name); if (CanFix()) x.ForeColor = CText; } } catch { }
+            try { Control x = (Control)sender; if (!x.IsDisposed && !IsRdp(x) && x.ForeColor != CText) { if (TraceOn && x is TreeView) TraceWho("ForeColor property set to", x.ForeColor.Name); if (CanFix()) x.ForeColor = CText; } } catch (Exception x_38) { Fail("Watch#3", x_38); }
         };
-        c.Disposed += delegate (object sender, EventArgs e) { watched.Remove((Control)sender); };
+        c.Disposed += delegate (object sender, EventArgs e) { try { watched.Remove((Control)sender); } catch (Exception ex) { Fail("Watch disposed", ex); } };
     }
 
     // RDP session controls (the remote screen) and everything inside them are skipped.
@@ -1514,8 +1653,8 @@ public static class RdcPaint
             if (ax != null)
             {
                 WatchAx(ax);
-                try { if (Opt("sessionguard")) Protect(ax, false); } catch { }      // opt-in: wrapper window behind the session
-                if (SessionBg) { try { HookRdpBackground(ax); } catch { } }
+                try { if (Opt("sessionguard")) Protect(ax, false); } catch (Exception x_39) { Fail("Walk", x_39); }      // opt-in: wrapper window behind the session
+                if (SessionBg) { try { HookRdpBackground(ax); } catch (Exception x_40) { Fail("Walk#2", x_40); } }
             }
             return;
         }
@@ -1541,7 +1680,7 @@ public static class RdcPaint
             TreeView lines = c as TreeView;
             if (lines != null && lines.LineColor != CLine) lines.LineColor = CLine;
         }
-        catch (Exception ex) { Note("colors failed " + KindOf(c) + ": " + ex.GetType().Name); }
+        catch (Exception ex) { Note("colors failed " + KindOf(c) + ": " + ex.GetType().Name); Fail("Style", ex); }
         if (c.IsHandleCreated) WhenCreated(c, PendingStyle, "style", delegate { StyleWindow(c); });
     }
 
@@ -1572,7 +1711,7 @@ public static class RdcPaint
             else if (c is ComboBox)
                 Theme(c, Dark ? "DarkMode_CFD" : "CFD");
         }
-        catch (Exception ex) { Note("style failed " + KindOf(c) + ": " + ex.GetType().Name); }
+        catch (Exception ex) { Note("style failed " + KindOf(c) + ": " + ex.GetType().Name); Fail("StyleWindow", ex); }
     }
 
     // ---- windows that are still being built ---------------------------------------------------------
@@ -1602,12 +1741,19 @@ public static class RdcPaint
         pending[c] = flags | kind;
         Note("wait " + what + " " + KindOf(c));
         // First try: a posted message runs before the window's first paint, so the theme is not late.
-        try { c.BeginInvoke(new MethodInvoker(delegate { RunWhenCreated(c, kind, what, work, 0); })); }
+        try
+        {
+            c.BeginInvoke(new MethodInvoker(delegate
+            {
+                try { RunWhenCreated(c, kind, what, work, 0); }
+                catch (Exception ex) { ClearPending(c, kind); Fail("RunWhenCreated", ex); }
+            }));
+        }
         catch (Exception ex)
         {
             ClearPending(c, kind);
             Note("wait failed " + what + " " + KindOf(c) + ": " + ex.GetType().Name);
-            Log("window work not scheduled (" + what + " " + KindOf(c) + "): " + ex.Message);
+            Fail("WhenCreated " + what, ex);
         }
     }
 
@@ -1626,7 +1772,7 @@ public static class RdcPaint
                 catch (Exception ex)
                 {
                     Note("failed " + what + " " + KindOf(c) + ": " + ex.GetType().Name);
-                    Log("window work failed (" + what + " " + KindOf(c) + "): " + ex);
+                    Fail("RunWhenCreated " + what, ex);
                 }
                 return;
             }
@@ -1638,7 +1784,11 @@ public static class RdcPaint
             }
             System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
             timer.Interval = 30;
-            timer.Tick += delegate { timer.Stop(); timer.Dispose(); RunWhenCreated(c, kind, what, work, tries + 1); };
+            timer.Tick += delegate
+            {
+                try { timer.Stop(); timer.Dispose(); RunWhenCreated(c, kind, what, work, tries + 1); }
+                catch (Exception ex) { ClearPending(c, kind); Fail("RunWhenCreated timer", ex); }
+            };
             timer.Start();
             return;
         }
@@ -1647,7 +1797,7 @@ public static class RdcPaint
         catch (Exception ex)
         {
             Note("failed " + what + " " + KindOf(c) + ": " + ex.GetType().Name);
-            Log("window work failed (" + what + " " + KindOf(c) + "): " + ex);
+            Fail("RunWhenCreated " + what + "#2", ex);
         }
     }
 
@@ -1710,8 +1860,8 @@ public static class RdcPaint
             }
             // The first note of an RDCMan run replaces the file (the last run's note stays until then, so a
             // restart after a crash does not lose it); later notes of the same run are added below it.
-            if (number == 1) System.IO.File.WriteAllText(path, sb.ToString());
-            else System.IO.File.AppendAllText(path, sb.ToString());
+            if (number == 1) System.IO.File.WriteAllText(path, Scrub(sb.ToString()));
+            else System.IO.File.AppendAllText(path, Scrub(sb.ToString()));
             Log("crash note written to " + path);
         }
         catch (Exception ex2) { Log("crash note not written: " + ex2.GetType().Name + " " + ex2.Message); }
@@ -1758,7 +1908,7 @@ public static class RdcPaint
         g.Owner = h;
         g.IsList = true;
         g.Label = LabelOf(c);
-        try { g.AssignHandle(h); } catch { return; }
+        try { g.AssignHandle(h); } catch (Exception x_41) { Fail("ProtectList", x_41); return; }
         guards[h] = g;
     }
 
@@ -1860,7 +2010,7 @@ public static class RdcPaint
             Log("server tree: dark scrollbars, classic rows");
             if (TraceOn) Trace("tree 0x" + h.ToInt64().ToString("X") + ": dark scrollbars with classic rows applied");
         }
-        catch { }
+        catch (Exception x_42) { Fail("ThemeScrollbarsOnly", x_42); }
     }
 
     static void Theme(Control c, string name)
@@ -1877,7 +2027,7 @@ public static class RdcPaint
             SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_REFRESH_FRAME);
             RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, RDW_FRAME_NOW);
         }
-        catch { }
+        catch (Exception x_43) { Fail("Theme", x_43); }
     }
 
     static void Strip(ToolStrip s)
@@ -1891,7 +2041,7 @@ public static class RdcPaint
             s.Items.CopyTo(items, 0);
             foreach (ToolStripItem i in items) Item(i);
         }
-        catch { }
+        catch (Exception x_44) { Fail("Strip", x_44); }
     }
 
     static void Item(ToolStripItem i)
@@ -1905,15 +2055,18 @@ public static class RdcPaint
     {
         public Renderer() : base(new Table()) { RoundedEdges = false; }
 
+        // Only our colour choice is guarded. Errors in WinForms' own drawing (base) stay RDCMan's.
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Enabled ? CText : CLine;
+            try { e.TextColor = e.Item.Enabled ? CText : CLine; }
+            catch (Exception ex) { Fail("OnRenderItemText", ex); }
             base.OnRenderItemText(e);
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
         {
-            e.ArrowColor = CText;
+            try { e.ArrowColor = CText; }
+            catch (Exception ex) { Fail("OnRenderArrow", ex); }
             base.OnRenderArrow(e);
         }
     }
@@ -1972,8 +2125,9 @@ public static class RdcPaint
 public class RdcColorizer : MarshalByRefObject
 {
     public override object InitializeLifetimeService() { return null; }
-    public void Start(string back, string text, string line, int pollMs, bool sessionBg, bool trace, string tracePath)
+    public void Start(string back, string text, string line, int pollMs, bool sessionBg, bool trace, string tracePath, string logPath)
     {
+        RdcPaint.LogPath = logPath;             // caught errors and hook notes from inside RDCMan go here
         RdcPaint.SessionBg = sessionBg;
         RdcPaint.TraceOn = trace;
         RdcPaint.TracePath = tracePath;
@@ -2011,22 +2165,24 @@ internal class StartupHook
     static void Log(string path, string msg)
     {
         if (string.IsNullOrEmpty(path)) return;
-        try { System.IO.File.AppendAllText(path, DateTime.Now.ToString("s") + " " + msg + Environment.NewLine); } catch { }
+        try { System.IO.File.AppendAllText(path, DateTime.Now.ToString("s") + " " + RdcPaint.Scrub(msg) + Environment.NewLine); } catch { }   // the log itself failed: nowhere to report it
     }
 }
 '@
 
-# Compile once per code version (hash in the name, so edits never reuse old code).
+# Compiled fresh for every start under a new random name, never reused: RDCMan runs as Administrator, and a
+# DLL that anything running as this user left in %TEMP% under the expected name must never be loaded into it.
+# Copies from earlier starts are removed; one that a running RDCMan still has open stays (the delete fails).
 function Get-ColorDll {
     $sha = [Security.Cryptography.SHA256]::Create()
     $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace('-', '').Substring(0, 10)
     $script:typeName = "RdcColorizer_$hash"
-    $dll = Join-Path $env:TEMP "$($script:typeName).dll"
-    if (-not (Test-Path $dll)) {
-        Add-Type -TypeDefinition $source.Replace('RdcColorizer', $script:typeName) `
-                 -ReferencedAssemblies System.Windows.Forms, System.Drawing `
-                 -OutputAssembly $dll -OutputType Library
-    }
+    Get-ChildItem -LiteralPath $env:TEMP -Filter 'RdcColorizer_*.dll' -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $dll = Join-Path $env:TEMP ('{0}_{1}.dll' -f $script:typeName, [guid]::NewGuid().ToString('N').Substring(0, 12))
+    Add-Type -TypeDefinition $source.Replace('RdcColorizer', $script:typeName) `
+             -ReferencedAssemblies System.Windows.Forms, System.Drawing `
+             -OutputAssembly $dll -OutputType Library
     return $dll
 }
 
@@ -2053,6 +2209,7 @@ $exe = $script:exe
 # RDCMan 3.x is one big .NET 8 exe (started normally, color code loaded via startup hook).
 function Test-ManagedExe([string]$Path) {
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    # A native exe (RDCMan 3.x) fails this check by design, so the failure is the answer, not an error.
     try { [void][Reflection.AssemblyName]::GetAssemblyName($Path); return $true } catch { return $false }
 }
 
@@ -2068,13 +2225,16 @@ function Show-TraceHint {
     else { Write-Host 'No trace file was written (the color code may not have loaded).' -ForegroundColor Yellow }
 }
 
-# Closes every running RDCMan.exe the hard way (taskkill /f), for a copy that hangs or is stuck in the
-# background. Unsaved changes in it are lost. Returns $true once no RDCMan is left.
+# Closes the RDCMan.exe running in this Windows session the hard way (taskkill /f), for a copy that hangs or
+# is stuck in the background. Unsaved changes in it are lost. Other users' RDCMan on a shared server (their own
+# sessions) is never closed: as Administrator a plain /im would end theirs too. Returns $true once no RDCMan
+# is left in this session.
 function Stop-RdcmanForce {
     Write-Host 'Force closing RDCMan (taskkill /f) ...' -ForegroundColor Yellow
-    & "$env:SystemRoot\System32\taskkill.exe" /f /im RDCMan.exe 2>$null | Out-Null
+    $here = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /f /im RDCMan.exe /fi "SESSION eq $here" 2>$null | Out-Null
     for ($i = 0; $i -lt 40; $i++) {
-        if (-not (Get-Process -Name RDCMan -ErrorAction SilentlyContinue)) { Write-Host 'RDCMan closed.' -ForegroundColor Green; return $true }
+        if (-not (Get-RdcmanHere)) { Write-Host 'RDCMan closed.' -ForegroundColor Green; return $true }
         Start-Sleep -Milliseconds 250
     }
     Write-Host 'RDCMan is still running. It may run as admin while this window does not, or as another user.' -ForegroundColor Yellow
@@ -2097,13 +2257,12 @@ function Test-EnterPressed {
             if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { return $true }
         }
     }
-    catch { }
+    catch { Write-CaughtError 'read a key press' $_ }
     return $false
 }
 
 function Invoke-HookMode($Theme, [string]$Exe) {
     $dll = Get-ColorDll
-    $hookLog = Join-Path $env:TEMP 'rdcman-color-hook.txt'
     $vars = 'DOTNET_STARTUP_HOOKS', 'RDCMAN_COLOR_BACK', 'RDCMAN_COLOR_TEXT', 'RDCMAN_COLOR_LINE', 'RDCMAN_COLOR_POLL', 'RDCMAN_COLOR_LOG', 'RDCMAN_COLOR_SESSIONBG', 'RDCMAN_COLOR_TRACE', 'RDCMAN_COLOR_TRACELOG'
 
     while ($true) {
@@ -2299,14 +2458,14 @@ function Invoke-OutsideMode($Theme) {
 
     $lastPid = 0; $capPid = 0; $warnedNoTree = $false; $warnedAccess = $false
     while ($true) {
-        $p = Get-Process -Name RDCMan -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+        $p = Get-RdcmanHere | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
         if (-not $p) {
             if ($lastPid -ne 0) { Write-Host 'RDCMan closed. Waiting for it to start again ...'; $lastPid = 0; $capPid = 0; $warnedNoTree = $false; $warnedAccess = $false }
         }
         else {
             if ($p.Id -ne $lastPid) { Write-Host "RDCMan found (PID $($p.Id))."; $lastPid = $p.Id }
             if ($p.Id -ne $capPid) {
-                try { $O::ApplyCaption([IntPtr]$p.MainWindowHandle, $back, $text, $line, $dark); Write-Host 'Recolored title bar / border.' } catch { }
+                try { $O::ApplyCaption([IntPtr]$p.MainWindowHandle, $back, $text, $line, $dark); Write-Host 'Recolored title bar / border.' } catch { Write-CaughtError 'outside mode title bar' $_ }
                 $capPid = $p.Id
             }
             $trees = $O::FindTrees([uint32]$p.Id, [IntPtr]$p.MainWindowHandle)
@@ -2334,11 +2493,11 @@ function Invoke-OutsideMode($Theme) {
 # RDCMan runs in its own PowerShell process, so even if it crashes or exits hard
 # this window is NOT closed - it shows what happened and waits for you.
 if (-not $HostChild) {
-    try { Set-Content -Path $savedPathFile -Value $exe -Encoding UTF8 } catch { }
+    try { Set-Content -LiteralPath $savedPathFile -Value $exe -Encoding UTF8 } catch { Write-CaughtError 'save RDCMan location' $_ }
 
     # RDCMan must be started by this script; a copy opened normally cannot be recolored fully.
     # A copy that is open or stuck in the background is force closed on Enter, then started here.
-    while (Get-Process -Name RDCMan -ErrorAction SilentlyContinue) {
+    while (Get-RdcmanHere) {
         Write-Host ''
         Write-Host 'RDCMan is already open, or stuck in the background.' -ForegroundColor Yellow
         $ans = (Read-Host 'Press Enter to force close it and start it here (unsaved RDCMan changes are lost), or Q + Enter to quit').Trim()
@@ -2374,7 +2533,7 @@ if (-not $HostChild) {
 
         Write-Host ''
         if ($code -eq 0) { Write-Host 'RDCMan closed.' -ForegroundColor Green }
-        else { Write-Host "RDCMan stopped with exit code $code. Details are above and in $logFile" -ForegroundColor Yellow }
+        else { Write-Host "RDCMan stopped with exit code $code. Details are above, in $logFile and in $hookLog" -ForegroundColor Yellow }
 
         Show-TraceHint
         $again = (Read-Host 'Press R + Enter to start RDCMan again, or just Enter to close').Trim()
@@ -2384,11 +2543,12 @@ if (-not $HostChild) {
 }
 
 # =================== child process: host RDCMan with the recolor code ========
+Remove-Item -LiteralPath $hookLog -Force -ErrorAction SilentlyContinue   # a fresh log for each start (absent at first start)
 $dll = Get-ColorDll
 $typeName = $script:typeName
 
 # A downloaded RDCMan.exe is marked "from the internet"; .NET refuses to host it until unblocked.
-try { Unblock-File -LiteralPath $exe -ErrorAction SilentlyContinue } catch { }
+try { Unblock-File -LiteralPath $exe -ErrorAction SilentlyContinue } catch { Write-CaughtError 'unblock RDCMan.exe' $_ }
 
 $setup = New-Object AppDomainSetup
 $setup.ApplicationBase = Split-Path -LiteralPath $exe
@@ -2401,7 +2561,7 @@ try {
     # so call Start through reflection on the real type (loaded here too).
     $colorizer = $domain.CreateInstanceFromAndUnwrap($dll, $typeName)
     $colorType = [Reflection.Assembly]::LoadFrom($dll).GetType($typeName, $true)
-    $startArgs = [object[]]@([string]$theme.Back, [string]$theme.Text, [string]$theme.Line, [int]$PollMs, [bool]$script:sessionBg, [bool]$script:traceOn, [string]$traceLog)
+    $startArgs = [object[]]@([string]$theme.Back, [string]$theme.Text, [string]$theme.Line, [int]$PollMs, [bool]$script:sessionBg, [bool]$script:traceOn, [string]$traceLog, [string]$hookLog)
     [void]$colorType.GetMethod('Start').Invoke($colorizer, $startArgs)
     [void]$domain.ExecuteAssembly($exe)     # blocks until RDCMan is closed
 }
@@ -2411,10 +2571,10 @@ catch {
     Write-Host ''
     Write-Host 'RDCMan could not be started from the script:' -ForegroundColor Red
     Write-Host $msg -ForegroundColor Red
-    try { Add-Content -Path $logFile -Value ("[{0}] {1}`r`n" -f (Get-Date), $msg) } catch { }
+    try { Add-Content -LiteralPath $logFile -Value ("[{0}] {1}`r`n" -f (Get-Date), (Hide-Private $msg)) } catch { }   # the log itself failed: nowhere left to report it
 }
 finally {
-    try { [AppDomain]::Unload($domain) } catch { }
+    try { [AppDomain]::Unload($domain) } catch { Write-CaughtError 'unload RDCMan AppDomain' $_ }
 }
 if ($failed) { exit 1 } else { exit 0 }
 __RDC_MAIN_END__#>
